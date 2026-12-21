@@ -2003,6 +2003,135 @@ int pause_state_machine_execution_test(bool use_global_mgr) {
     return 0;
 }
 
+/** Exercise a fixed learner over TCP. Restarts retain only TestMgr and TestSm
+ * in memory, so this checks replication and quorum, not disk durability. */
+int fixed_learner_quorum_test() {
+    std::atomic<bool> learner_led(false);
+    raft_server::init_options options;
+    /** Capture even a transient learner promotion across both server lifetimes. */
+    options.raft_callback_ = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::BecomeLeader && param->myId == 4) learner_led = true;
+        return cb_func::Ok;
+    };
+    RaftAsioPkg a(1, "tcp://127.0.0.1:20010");
+    RaftAsioPkg b(2, "tcp://127.0.0.1:20020");
+    RaftAsioPkg c(3, "tcp://127.0.0.1:20030");
+    RaftAsioPkg learner(4, "tcp://127.0.0.1:20040");
+    std::vector<RaftAsioPkg*> nodes = {&a, &b, &c, &learner};
+    cluster_config config;
+    for (auto node : nodes) {
+        config.get_servers().push_back(cs_new<srv_config>(
+            node->myId, 0, node->myEndpoint, "", node == &learner));
+    }
+
+    /** Release the port and Raft instance while retaining local log and data. */
+    auto stop = [](RaftAsioPkg* node) {
+        if (!node->raftServer) return;
+        node->raftServer->shutdown();
+        node->stopAsio();
+        node->raftServer.reset();
+    };
+    /** Join all remaining workers even on an early assertion failure. */
+    TestSuite::GcFunc cleanup([&] {
+        for (auto node : nodes) stop(node);
+    });
+
+    raft_params params;
+    params.with_hb_interval(100).with_election_timeout_lower(500)
+          .with_election_timeout_upper(1000).with_snapshot_enabled(0);
+    params.return_method_ = raft_params::async_handler;
+    // Allow the two voter outages to overlap without expiring leadership.
+    params.leadership_expiry_ = 30000;
+    for (auto node : nodes) {
+        node->sMgr = cs_new<TestMgr>(node->myId, node->myEndpoint);
+        node->sMgr->save_config(config);
+        node->sm = cs_new<TestSm>();
+        node->restartServer(&params, false, false, options);
+    }
+
+    /** Poll observable progress with a finite deadline on the test thread. */
+    auto await_state = [](const std::function<bool()>& ready) {
+        using namespace std::chrono;
+        const auto end = steady_clock::now() + seconds(10);
+        while (!ready()) {
+            if (steady_clock::now() >= end) return false;
+            TestSuite::sleep_ms(10);
+        }
+        return true;
+    };
+    ptr<raft_server> leader;
+    /** Wait for the elected leader's configuration to commit on every node. */
+    CHK_TRUE(await_state([&] {
+        const int id = learner.raftServer->get_leader();
+        if (id < 1 || id > 3 || !nodes[id - 1]->raftServer->is_leader()) return false;
+        for (auto node : nodes) {
+            if (node->raftServer->get_leader() != id ||
+                !node->raftServer->get_committed_log_idx()) return false;
+        }
+        leader = nodes[id - 1]->raftServer;
+        return true;
+    }));
+    const auto term = leader->get_term();
+    CHK_TRUE(learner.raftServer->get_srv_config(4)->is_learner());
+    CHK_FALSE(learner.raftServer->request_leadership());
+    leader->yield_leadership(false, 4);
+
+    std::vector<RaftAsioPkg*> followers;
+    for (auto node : nodes) {
+        if (node != &learner && node->raftServer != leader) {
+            followers.push_back(node);
+            stop(node);
+        }
+    }
+    const auto first = leader->get_last_log_idx() + 1;
+    auto msg = buffer::alloc(1);
+    msg->data_begin()[0] = 11;
+    auto pending = leader->append_entries({msg});
+    CHK_TRUE(pending->get_accepted());
+    /** Require the leader to observe the learner's accepted AppendEntries. */
+    CHK_TRUE(await_state([&] {
+        return leader->get_peer_info(4).last_log_idx_ == first;
+    }));
+    CHK_TRUE(leader->get_target_committed_log_idx() < first);
+    CHK_TRUE(learner.raftServer->get_committed_log_idx() < first);
+    CHK_FALSE(pending->has_result());
+
+    followers.at(0)->restartServer(&params, false, false, options);
+    /** One returning voter suffices to commit and propagate the pending entry. */
+    CHK_TRUE(await_state([&] {
+        return pending->has_result() && learner.getTestSm()->getData(first);
+    }));
+    CHK_EQ(cmd_result_code::OK, pending->get_result_code());
+    stop(&learner);
+    auto saved = learner.sMgr->load_log_store()->entry_at(first);
+    CHK_TRUE(saved && saved->get_buf_ptr() && saved->get_buf().size() == 1);
+    CHK_EQ(11, int(saved->get_buf().data_begin()[0]));
+    auto next = buffer::alloc(1);
+    next->data_begin()[0] = 22;
+    auto result = leader->append_entries({next});
+    CHK_TRUE(result->get_accepted());
+    /** Two voters must make progress with the learner and third voter down. */
+    CHK_TRUE(await_state([&] { return result->has_result(); }));
+    CHK_EQ(cmd_result_code::OK, result->get_result_code());
+    learner.restartServer(&params, false, false, options);
+    /** Wait for application of the entry missed while disconnected. */
+    CHK_TRUE(await_state([&] {
+        return learner.getTestSm()->last_commit_index() >= first + 1;
+    }));
+    for (auto idx : {first, first + 1}) {
+        auto data = learner.getTestSm()->getData(idx);
+        CHK_TRUE(data && data->size() == 1);
+        CHK_EQ(idx == first ? 11 : 22, int(data->data_begin()[0]));
+    }
+    CHK_TRUE(learner.raftServer->get_srv_config(4)->is_learner());
+    CHK_FALSE(learner.raftServer->request_leadership());
+    CHK_FALSE(learner.raftServer->is_leader());
+    CHK_FALSE(learner_led.load());
+    CHK_TRUE(leader->is_leader());
+    CHK_EQ(term, leader->get_term());
+    return 0;
+}
+
 int flip_learner_flag_test() {
     reset_log_files();
 
@@ -2564,6 +2693,8 @@ int main(int argc, char** argv) {
     ts.doTest( "pause state machine execution test",
                pause_state_machine_execution_test,
                TestRange<bool>( {false, true} ) );
+
+    ts.doTest( "fixed learner quorum test", fixed_learner_quorum_test );
 
     ts.doTest( "flip learner flag test",
                flip_learner_flag_test);
