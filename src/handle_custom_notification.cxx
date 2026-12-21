@@ -219,6 +219,9 @@ ptr<resp_msg> raft_server::handle_leadership_takeover
     }
     p_in("[LEADERSHIP TAKEOVER] got request");
 
+    // A delayed takeover can arrive after demotion. Do not advance the term or self-vote.
+    if (im_learner_) return resp;
+
     // Initiate force vote (ignoring priority).
     initiate_vote(true);
 

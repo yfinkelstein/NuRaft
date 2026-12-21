@@ -17,6 +17,7 @@ limitations under the License.
 
 #include "debugging_options.hxx"
 #include "fake_network.hxx"
+#include "handle_custom_notification.hxx"
 #include "raft_package_fake.hxx"
 #include "fake_executer.hxx"
 
@@ -437,7 +438,8 @@ int leader_election_with_catching_up_server_test() {
     return 0;
 }
 
-int leadership_takeover_basic_test() {
+/** Drive graceful handoff in both directions, optionally with a higher-priority non-voter. */
+int leadership_takeover_basic_test(bool learner) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -450,7 +452,11 @@ int leadership_takeover_basic_test() {
     RaftPkg s3(f_base, 3, s3_addr);
     std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
-    CHK_Z( launch_servers( pkgs ) );
+    /** Configure S3 before its membership is replicated to the group. */
+    auto configure = [learner](RaftPkg* member) {
+        if (member->myId == 3) member->getTestMgr()->get_srv_config()->set_learner(learner);
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, configure ) );
     CHK_Z( make_group( pkgs ) );
 
     // Set the priority of S2 to 10.
@@ -461,13 +467,39 @@ int leadership_takeover_basic_test() {
     s1.fNet->execReqResp();
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
-    // Set the priority of S3 to 5.
-    CHK_EQ( raft_server::PrioritySetResult::SET, s1.raftServer->set_priority(3, 5) );
+    // The learner outranks S2, so automatic selection must check membership.
+    CHK_EQ( raft_server::PrioritySetResult::SET, s1.raftServer->set_priority(3, learner ? 20 : 5) );
     // Send priority change reqs.
     s1.fNet->execReqResp();
     // Send reqs again for commit.
     s1.fNet->execReqResp();
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    if (learner) {
+        // Drain any outstanding configuration replies before checking for transfer traffic.
+        s1.fNet->execReqResp();
+        CHK_TRUE( s1.raftServer->get_srv_config(3)->is_learner() );
+        CHK_TRUE( s3.raftServer->get_srv_config(3)->is_learner() );
+        CHK_EQ( 1, s3.raftServer->get_leader() );
+        CHK_FALSE( s3.raftServer->request_leadership() );
+        s1.raftServer->yield_leadership(false, 3);
+        CHK_Z( s1.fNet->getNumPendingReqs(s3_addr) );
+        CHK_Z( s1.fNet->getNumPendingReqs(s2_addr) );
+
+        // Deliver a previously queued takeover through the ordinary notification handler.
+        const auto term = s3.raftServer->get_term();
+        auto req = cs_new<req_msg>(term, msg_type::custom_notification_request, 1, 3,
+                                   s1.raftServer->get_last_log_term(),
+                                   s1.raftServer->get_last_log_idx(),
+                                   s1.raftServer->get_committed_log_idx());
+        custom_notification_msg message(custom_notification_msg::leadership_takeover);
+        req->log_entries().push_back(cs_new<log_entry>(0, message.serialize(), log_val_type::custom));
+        auto reply = s3.fNet->gotMsg(req);
+        CHK_NONNULL( reply.get() );
+        CHK_EQ( term, s3.raftServer->get_term() );
+        CHK_Z( s3.fNet->getNumPendingReqs(s1_addr) );
+        CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
+    }
 
     // Yield leadership.
     s1.dbgLog(" --- yield leadership ---");
@@ -1103,7 +1135,8 @@ int main(int argc, char** argv) {
                leader_election_with_catching_up_server_test );
 
     ts.doTest( "leadership takeover basic test",
-               leadership_takeover_basic_test );
+               leadership_takeover_basic_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "leadership takeover with designated successor test",
                leadership_takeover_designated_successor_test );

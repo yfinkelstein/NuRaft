@@ -1455,6 +1455,8 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
     ulong p_matched_idx = p->get_matched_idx();
     if ( write_paused_ &&
          p->get_id() == next_leader_candidate_ &&
+         // Membership may have changed since nomination.
+         is_regular_member(p) &&
          p_matched_idx &&
          p_matched_idx == log_store_->next_slot() - 1 &&
          p->make_busy() ) {

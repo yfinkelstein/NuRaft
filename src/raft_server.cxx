@@ -1435,6 +1435,8 @@ void raft_server::yield_leadership(bool immediate_yield,
         if (entry != peers_.end()) {
             int32 srv_id = entry->first;
             ptr<peer>& pp = entry->second;
+            // A known non-voter cannot request or receive a directed handoff.
+            if (!is_regular_member(pp)) return;
             auto peer_srv_conf = pp->get_config();
             max_priority = peer_srv_conf->get_priority();
             candidate_id = srv_id;
@@ -1449,6 +1451,7 @@ void raft_server::yield_leadership(bool immediate_yield,
         for (auto& entry: peers_) {
             int32 srv_id = entry.first;
             ptr<peer>& pp = entry.second;
+            if (!is_regular_member(pp)) continue;
             uint64_t pp_last_resp_ms = pp->get_resp_timer_us() / 1000;
 
             auto peer_srv_conf = pp->get_config();
@@ -1534,6 +1537,8 @@ bool raft_server::request_leadership() {
     }
 
     recur_lock(lock_);
+    // Read the local role under the same lock as membership installation.
+    if (im_learner_) return false;
     auto entry = peers_.find(leader_);
     if (entry == peers_.end()) {
         p_er("cannot request leadership: cannot find peer for "
