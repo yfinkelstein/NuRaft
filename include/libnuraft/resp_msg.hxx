@@ -112,6 +112,13 @@ public:
         return cb_func_(_resp);
     }
 
+    /**
+     * In the Asio transport, a deferred AppendEntries reply uses a distinct one-shot
+     * result as a readiness gate. OK without an exception sends the original reply,
+     * ignoring its payload. A null result, error or non-OK code closes the session.
+     * The producer must own each result until completion and resolve or cancel all
+     * gates before stopping Asio. Forwarded client replies still use the result payload.
+     */
     void set_async_cb(resp_async_cb _func) {
         async_cb_func_ = _func;
     }

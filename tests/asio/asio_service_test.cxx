@@ -33,12 +33,12 @@ limitations under the License.
     using asio_error_code = asio::error_code;
 #endif
 
+#include <future>
 #include <unordered_map>
 
 #include <stdio.h>
 
 #if defined(__linux__) || defined(__APPLE__)
-    #include <future>
     #include <pthread.h>
 #endif
 #if defined(__linux__)
@@ -138,6 +138,112 @@ int resolver_worker_thread_name_test() {
     return 0;
 }
 #endif
+
+/** Send a data entry and matching heartbeats. A failed gate must retire the session
+ * even if the producer retains its completion object. */
+int deferred_append_reply_test() {
+    RaftAsioPkg follower(2, "127.0.0.1:20020");
+    using Gate = cmd_result<ptr<buffer>>;
+    std::atomic<size_t> sent(0), received(0), closed(0);
+    /** Each failure requires a new connection for the next request. */
+    enum Outcome { delayed, failed, exception, cancelled, missing, immediate, count };
+    std::promise<ptr<Gate>> pending[count];
+    std::atomic<size_t> requests(0);
+
+    /** Observe metadata on the wire, independently of the original response appendix. */
+    follower.readRespMeta = [&](const asio_service::meta_cb_params&,
+                                const std::string& meta) {
+        if (meta == "durable") ++received;
+        return true;
+    };
+    /** Serialization must never start for failed gates. */
+    follower.writeRespMeta = [&](const asio_service::meta_cb_params&) {
+        ++sent;
+        return std::string("durable");
+    };
+    raft_server::init_options options;
+    options.skip_initial_election_timeout_ = true;
+    /** Defer accepted replies. The last result is ready before registration. */
+    options.raft_callback_ = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::ConnectionClosed) ++closed;
+        if (type != cb_func::SentAppendEntriesResp) return cb_func::Ok;
+        auto* reply = static_cast<resp_msg*>(param->ctx);
+        if (!reply || !reply->get_accepted()) return cb_func::ReturnNull;
+        const size_t index = requests++;
+        if (index >= count) return cb_func::ReturnNull;
+        auto gate = index == missing ? nullptr : cs_new<Gate>();
+        auto appendix = buffer::alloc(4);
+        appendix->put(int32(123));
+        appendix->pos(0);
+        reply->set_ctx(appendix);
+        if (index == immediate) {
+            ptr<buffer> empty;
+            ptr<std::exception> error;
+            gate->set_result(empty, error);
+        }
+        /** Hand Asio the gate without retaining the borrowed reply. */
+        reply->set_async_cb([gate] { return gate; });
+        pending[index].set_value(gate);
+        return cb_func::Ok;
+    };
+    follower.initServer(false, false, false, options);
+    /** Join the workers before their callbacks can outlive the test state. */
+    TestSuite::GcFunc cleanup([&] {
+        follower.raftServer->shutdown();
+        follower.stopAsio();
+        SimpleLogger::shutdown();
+    });
+
+    ptr<rpc_client> client;
+    for (size_t ii = 0; ii < count; ++ii) {
+        if (ii != failed) client = follower.asioSvc->create_client(follower.myEndpoint);
+        auto request = cs_new<req_msg>(10, msg_type::append_entries_request, 1, 2,
+                                       ii == delayed ? 0 : 10, ii == delayed ? 0 : 1, 0);
+        if (ii == delayed) {
+            auto data = buffer::alloc(4);
+            data->put(int32(42));
+            data->pos(0);
+            request->log_entries().push_back(cs_new<log_entry>(10, data));
+        }
+        auto response = cs_new<std::promise<ptr<resp_msg>>>();
+        auto future = response->get_future();
+        /** Retain the promise until a reply or transport error arrives. */
+        rpc_handler done = [response](ptr<resp_msg>& reply, ptr<rpc_exception>& error) {
+            response->set_value(error ? nullptr : reply);
+        };
+        auto waiting = pending[ii].get_future();
+        client->send(request, done, 5000);
+        CHK_TRUE(waiting.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto gate = waiting.get();
+        if (ii != immediate && ii != missing) {
+            CHK_TRUE(future.wait_for(std::chrono::milliseconds(10)) ==
+                     std::future_status::timeout);
+            ptr<std::exception> error;
+            if (ii == exception) error = cs_new<std::runtime_error>("failed sync");
+            auto ignored = buffer::alloc(1);
+            auto code = cmd_result_code::OK;
+            if (ii == failed) code = cmd_result_code::FAILED;
+            if (ii == cancelled) code = cmd_result_code::CANCELLED;
+            gate->set_result(ignored, error, code);
+        }
+        CHK_TRUE(future.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+        auto reply = future.get();
+        if (ii != delayed && ii != immediate) {
+            CHK_TRUE(!reply);
+            CHK_EQ(ii, closed.load());
+            CHK_EQ(1, sent.load());
+        } else {
+            CHK_NONNULL(reply.get());
+            CHK_TRUE(reply->get_accepted());
+            CHK_EQ(2, reply->get_next_idx());
+            CHK_NONNULL(reply->get_ctx().get());
+            CHK_EQ(4, reply->get_ctx()->size());
+            CHK_EQ(123, reply->get_ctx()->get_int());
+            CHK_EQ(ii == delayed ? 1 : 2, received.load());
+        }
+    }
+    return 0;
+}
 
 int make_group_test() {
     reset_log_files();
@@ -2378,6 +2484,9 @@ int main(int argc, char** argv) {
     ts.doTest( "resolver worker has a distinct thread name",
                resolver_worker_thread_name_test );
 #endif
+
+    ts.doTest( "deferred append reply test",
+               deferred_append_reply_test );
 
     ts.doTest( "make group test",
                make_group_test );

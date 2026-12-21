@@ -877,6 +877,35 @@ private:
             return;
         }
 
+        if (req->get_type() == msg_type::append_entries_request && resp->has_async_cb()) {
+            auto gate = resp->call_async_cb();
+            resp->set_async_cb(nullptr);
+            if (!gate) {
+                stop();
+                return;
+            }
+            /** Complete inline or from a WAL worker. Release the captures after posting
+             * so a retained result cannot keep the connection alive. */
+            gate->when_ready([self, req, resp](cmd_result<ptr<buffer>>& result,
+                                               ptr<std::exception>& error) mutable {
+                const bool ready =
+                    !error && result.get_result_code() == cmd_result_code::OK;
+                /** Keep the appendix and metadata on success. Failure retires the
+                 * session before serialization or the next read. */
+                asio::post(self->ssl_strand_, [self, req, resp, ready] {
+                    if (ready) {
+                        self->on_resp_ready(req, resp);
+                    } else {
+                        self->stop();
+                    }
+                });
+                self.reset();
+                req.reset();
+                resp.reset();
+            });
+            return;
+        }
+
         if (resp->has_async_cb()) {
             // Response will be ready later, setup a callback function
             // (only for auto-forwarding with `client_request` type
