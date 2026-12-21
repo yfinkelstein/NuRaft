@@ -163,6 +163,9 @@ void raft_server::request_append_entries() {
     // We should call it here.
     if ( peers_.size() == 0 ||
          get_quorum_for_commit() == 0 ) {
+        cb_func::Param param(id_, leader_);
+        if (ctx_->cb_func_.call(cb_func::CommitWithoutPeer, &param) ==
+            CbReturnCode::ReturnNull) return;
         uint64_t leader_index = get_current_leader_index();
         commit(leader_index);
         return;
@@ -215,7 +218,9 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                 cb_func::Param cb_param(id_, leader_, p->get_id());
                 CbReturnCode rc =
                     ctx_->cb_func_.call(cb_func::AutoAdjustQuorum, &cb_param);
-                if (rc == CbReturnCode::ReturnNull) {
+                if (rc == CbReturnCode::ReturnNull ||
+                    ctx_->cb_func_.call(cb_func::CommitWithoutPeer, &cb_param) ==
+                        CbReturnCode::ReturnNull) {
                     // Callback function rejected the adjustment.
                     p_wn("quorum size adjustment was declined by callback");
                 } else {

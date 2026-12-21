@@ -241,6 +241,13 @@ public:
          * ctx: pointer to term number.
          */
         LeaderSmCatchingUp = 30,
+
+        /**
+         * The leader would commit without consulting peer match indexes or
+         * state_machine::adjust_commit_index. ReturnNull vetoes this shortcut.
+         * ctx is null. Called under the Raft lock, so never block here.
+         */
+        CommitWithoutPeer = 31,
     };
 
     struct Param {

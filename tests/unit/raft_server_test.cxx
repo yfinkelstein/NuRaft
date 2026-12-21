@@ -94,6 +94,35 @@ int blocking_commit_timeout_result_test() {
     return 0;
 }
 
+/** A singleton must honor a fixed-voter embedder's veto, even at election. */
+int commit_without_peer_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> network = cs_new<FakeNetworkBase>();
+    RaftPkg node(network, 1, "S1");
+    bool veto = true;
+    /** Suppress the shortcut until the test explicitly opts back in. */
+    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::CommitWithoutPeer && veto) return cb_func::ReturnNull;
+        return cb_default(type, param);
+    };
+    raft_params params;
+    params.with_election_timeout_lower(0);
+    params.return_method_ = raft_params::async_handler;
+    params.use_bg_thread_for_urgent_commit_ = false;
+    CHK_Z( launch_servers({&node}, &params, false, callback) );
+    CHK_GT( node.raftServer->get_log_idx_at_becoming_leader(), 0 );
+    CHK_Z( node.raftServer->get_target_committed_log_idx() );
+    node.raftServer->append_entries({buffer::alloc(1)});
+    CHK_Z( node.raftServer->get_target_committed_log_idx() );
+    veto = false;
+    node.raftServer->append_entries({buffer::alloc(1)});
+    CHK_EQ( node.raftServer->get_target_committed_log_idx(),
+            node.raftServer->get_last_log_idx() );
+    node.raftServer->shutdown();
+    network->destroy();
+    return 0;
+}
+
 int make_group_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2258,6 +2287,9 @@ int main(int argc, char** argv) {
 
     // Disable reconnection timer for deterministic test.
     debugging_options::get_instance().disable_reconn_backoff_ = true;
+
+    ts.doTest( "commit without peer test",
+               commit_without_peer_test );
 
     ts.doTest( "make group test",
                make_group_test );
