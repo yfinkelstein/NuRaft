@@ -340,6 +340,53 @@ int new_joiner_take_over_test() {
     return 0;
 }
 
+/** Compare cold followers before any heartbeat. Pre-vote echoes the candidate's term,
+ * while RequestVote saves both terms in TestMgr and records a choice only on the voter. */
+int learner_vote_response_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    RaftPkg voter(f_base, 2, "S2");
+    RaftPkg learner(f_base, 3, "S3");
+
+    cluster_config config;
+    config.get_servers().push_back(cs_new<srv_config>(1, "S1"));
+    config.get_servers().push_back(cs_new<srv_config>(2, "S2"));
+    config.get_servers().push_back(cs_new<srv_config>(3, "S3"));
+    config.get_server(3)->set_learner(true);
+    /** Give each test state manager a private configuration copy before it reads its own role. */
+    auto init = [&](RaftPkg* pkg) { pkg->sMgr->save_config(config); };
+    for (RaftPkg* pkg : {&voter, &learner}) {
+        pkg->initServer(nullptr, raft_server::init_options(false, true, true), init);
+        pkg->fNet->listen(pkg->raftServer);
+        const bool can_vote = pkg == &voter;
+        CHK_EQ( !can_vote, pkg->raftServer->get_srv_config(pkg->myId)->is_learner() );
+        const auto term = pkg->raftServer->get_term();
+        auto pre = cs_new<req_msg>(term + 1, msg_type::pre_vote_request,
+                                   1, pkg->myId, 0, 0, 0);
+        auto reply = pkg->fNet->gotMsg(pre);
+        CHK_NONNULL( reply.get() );
+        CHK_EQ( can_vote, reply->get_accepted() );
+        CHK_EQ( term + 1, reply->get_term() );
+        CHK_EQ( term, pkg->raftServer->get_term() );
+
+        // The candidate increments its term after pre-vote.
+        auto vote = cs_new<req_msg>(term + 2, msg_type::request_vote_request,
+                                    1, pkg->myId, 0, 0, 0);
+        reply = pkg->fNet->gotMsg(vote);
+        CHK_NONNULL( reply.get() );
+        CHK_EQ( can_vote, reply->get_accepted() );
+        CHK_EQ( term + 2, reply->get_term() );
+        auto saved = pkg->sMgr->read_state();
+        CHK_NONNULL( saved.get() );
+        CHK_EQ( term + 2, saved->get_term() );
+        CHK_EQ( can_vote ? 1 : -1, saved->get_voted_for() );
+    }
+    voter.raftServer->shutdown();
+    learner.raftServer->shutdown();
+    f_base->destroy();
+    return 0;
+}
+
 int learner_to_normal_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -439,6 +486,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "new joiner take over test",
                new_joiner_take_over_test );
+
+    ts.doTest( "learner vote response test",
+               learner_vote_response_test );
 
     ts.doTest( "learner to normal test",
                learner_to_normal_test );
