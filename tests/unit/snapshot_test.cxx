@@ -36,13 +36,16 @@ using raft_result = cmd_result< ptr<buffer> >;
 
 namespace snapshot_test {
 
+/** Build a one-page final request. Raw mode carries one byte at offset zero. */
 static ptr<req_msg> make_final_snapshot_req(RaftPkg& src,
                                             RaftPkg& dst,
-                                            ulong snapshot_idx) {
+                                            ulong snapshot_idx,
+                                            snapshot::type format = snapshot::logical_object) {
     ptr<snapshot> snp = cs_new<snapshot>
                         ( snapshot_idx,
                           src.raftServer->get_term(),
-                          dst.raftServer->get_config() );
+                          dst.raftServer->get_config(),
+                          format == snapshot::raw_binary ? 1 : 0, format );
     ptr<buffer> data = buffer::alloc(1);
     data->put((byte)0);
     data->pos(0);
@@ -62,6 +65,36 @@ static ptr<req_msg> make_final_snapshot_req(RaftPkg& src,
                          src.raftServer->get_committed_log_idx() );
     req->log_entries().push_back(entry);
     return req;
+}
+
+/** A current receiver signals completion without saving. New raw data still uses byte offsets. */
+int snapshot_decline_compatibility_test() {
+    reset_log_files();
+    auto net = cs_new<FakeNetworkBase>();
+    RaftPkg leader(net, 1, "S1"), target(net, 2, "S2");
+    std::vector<RaftPkg*> all{&leader, &target};
+    CHK_Z(launch_servers(all));
+    CHK_Z(make_group(all));
+    const auto current = target.raftServer->get_committed_log_idx();
+    const auto prior = target.getTestSm()->last_snapshot();
+    for (auto type : {snapshot::logical_object, snapshot::raw_binary}) {
+        auto req = make_final_snapshot_req(leader, target, current, type);
+        auto resp = target.fNet->gotMsg(req);
+        CHK_NONNULL(resp.get());
+        CHK_FALSE(resp->get_accepted());
+        CHK_NONNULL(resp->get_ctx().get());
+        CHK_TRUE(prior == target.getTestSm()->last_snapshot());
+    }
+    auto raw = make_final_snapshot_req(leader, target, current + 1, snapshot::raw_binary);
+    auto resp = target.fNet->gotMsg(raw);
+    CHK_NONNULL(resp.get());
+    CHK_TRUE(resp->get_accepted());
+    CHK_EQ(ulong(1), resp->get_next_idx());
+    CHK_NULL(resp->get_ctx().get());
+    CHK_EQ(current + 1, target.getTestSm()->last_snapshot()->get_last_log_idx());
+    for (auto pkg : all) pkg->raftServer->shutdown();
+    net->destroy();
+    return 0;
 }
 
 int snapshot_overlapping_finalization_test() {
@@ -164,6 +197,144 @@ int snapshot_stale_finalization_test() {
     s3.raftServer->shutdown();
     f_base->destroy();
 
+    return 0;
+}
+
+/** Keep first-attempt input detached and count ordinary callbacks on the fake network thread. */
+struct StagingSm : TestSm {
+    /** First transfer goes only to a disposable staging cursor. */
+    bool staging = true;
+    /** Corrupted checkpoint identity in the first disposable attempt. */
+    ulong stagedCut = 0;
+    /** Ordinary writes must start only after the vetoed transfer has ended. */
+    size_t saves = 0;
+    /** Number of state-machine installations. */
+    size_t installs = 0;
+
+    /** Discard staged objects. Delegate a clean retry to the normal state machine. */
+    void save_logical_snp_obj(snapshot& s, ulong& id, buffer& b, bool first, bool last) override {
+        if (staging) {
+            if (first) {
+                buffer_serializer metadata(b);
+                metadata.get_u64();
+                stagedCut = metadata.get_u64() + 1; // Inject a mismatched cut.
+            }
+            ++id;
+            return;
+        }
+        ++saves;
+        TestSm::save_logical_snp_obj(s, id, b, first, last);
+    }
+
+    /** Track any erroneous installation of the declined snapshot. */
+    bool apply_snapshot(snapshot& s) override {
+        ++installs;
+        return TestSm::apply_snapshot(s);
+    }
+};
+
+/** A rejected staged final page must not compact the follower's log. Both ordinary
+ * peers and pending joiners must restart from metadata, independent of voting status.
+ */
+int snapshot_decline_test(size_t mode) {
+    reset_log_files();
+    auto net = cs_new<FakeNetworkBase>();
+    RaftPkg leader(net, 1, "S1"), voter(net, 2, "S2"), target(net, 3, "S3");
+    std::vector<RaftPkg*> all{&leader, &voter, &target};
+    const bool joining = mode >= 2;
+    const bool learner = mode % 2;
+    auto receiver = cs_new<StagingSm>();
+    /** Install the staging fixture only at the receiving peer before its server starts. */
+    auto setup = [&](RaftPkg* pkg) {
+        if (pkg != &target) return;
+        pkg->sm = receiver;
+        pkg->ctx->state_machine_ = receiver;
+        pkg->getTestMgr()->get_srv_config()->set_learner(learner);
+    };
+    bool armed = false;
+    std::vector<ulong> offsets;
+    /** Model the failed final SYS comparison of an isolated receive attempt. */
+    auto hook = [&](cb_func::Type type, cb_func::Param* p) {
+        if (armed && type == cb_func::SaveSnapshot && p->myId == target.myId) {
+            auto& req = *static_cast<snapshot_sync_req*>(p->ctx);
+            offsets.push_back(req.get_offset());
+            if (receiver->staging && req.is_done() &&
+                receiver->stagedCut != req.get_snapshot().get_last_log_idx()) {
+                receiver->staging = false;
+                return cb_func::ReturnNull;
+            }
+        }
+        return cb_default(type, p);
+    };
+    CHK_Z(launch_servers(all, nullptr, false, hook, setup));
+    std::vector<RaftPkg*> initial{&leader, &voter};
+    if (!joining) initial.push_back(&target);
+    CHK_Z(make_group(initial));
+    auto params = leader.raftServer->get_current_params();
+    params.return_method_ = raft_params::async_handler;
+    leader.raftServer->update_params(params);
+    for (size_t i = 0; i < 6; ++i) {
+        auto value = buffer::alloc(8);
+        value->put(ulong(i));
+        leader.raftServer->append_entries({value});
+        leader.fNet->execReqResp("S2");
+        leader.fNet->execReqResp("S2");
+        CHK_Z(wait_for_sm_exec(all, COMMIT_TIMEOUT_SEC));
+    }
+    armed = true;
+    if (joining) leader.raftServer->add_srv(*target.getTestMgr()->get_srv_config());
+    else {
+        leader.fNet->makeReqFail("S3");
+        leader.fTimer->invoke(timer_task_type::heartbeat_timer);
+    }
+    auto log = target.raftServer->get_log_store();
+    const auto start = log->start_index();
+    const auto end = log->next_slot();
+    /** Compare serialized terms, entry kinds and contents throughout the retained log. */
+    auto prefix = [&]() {
+        std::vector<std::string> entries;
+        for (ulong i = start; i < end; ++i) {
+            auto bytes = log->entry_at(i)->serialize();
+            entries.emplace_back(reinterpret_cast<const char*>(bytes->data_begin()), bytes->size());
+        }
+        return entries;
+    };
+    const auto retained = prefix();
+    for (int i = 0; i < 64 && receiver->staging; ++i) leader.fNet->execReqResp();
+    CHK_FALSE(receiver->staging);
+    CHK_GT(offsets.size(), size_t(1));
+    CHK_Z(offsets.front());
+    CHK_EQ(offsets.back() + 1, receiver->stagedCut);
+    CHK_Z(receiver->saves);
+    CHK_Z(receiver->installs);
+    CHK_EQ(start, log->start_index());
+    CHK_EQ(end, log->next_slot());
+    CHK_TRUE(prefix() == retained);
+    if (!joining) CHK_GT(end, start);
+    const auto count = offsets.size();
+    for (int i = 0; i < 64 && offsets.size() == count; ++i) leader.fNet->execReqResp();
+    CHK_GT(offsets.size(), count);
+    _msg("mode %zu preserved [%lu,%lu) declined %lu retry %lu\n",
+         mode, start, end, offsets[count - 1], offsets[count]);
+    const auto retry = offsets[count];
+    for (int i = 0; i < 64 && !receiver->installs; ++i) leader.fNet->execReqResp();
+    for (int i = 0; i < 6; ++i) leader.fNet->execReqResp();
+    CHK_Z(wait_for_sm_exec(all, COMMIT_TIMEOUT_SEC));
+    // Flush the post-snapshot tail after the membership change commits.
+    leader.fTimer->invoke(timer_task_type::heartbeat_timer);
+    leader.fNet->execReqResp();
+    leader.fNet->execReqResp();
+    CHK_Z(wait_for_sm_exec(all, COMMIT_TIMEOUT_SEC));
+    const auto member = leader.raftServer->get_srv_config(target.myId);
+    for (auto pkg : all) pkg->raftServer->shutdown();
+    net->destroy();
+    CHK_Z(retry);
+    CHK_EQ(size_t(1), receiver->installs);
+    CHK_GT(receiver->saves, size_t(0));
+    CHK_NONNULL(member.get());
+    CHK_EQ(learner, member->is_learner());
+    CHK_TRUE(receiver->isSame(*leader.getTestSm()));
+    CHK_Z(leader.getTestSm()->getNumOpenedUserCtxs());
     return 0;
 }
 
@@ -967,6 +1138,10 @@ int main(int argc, char* argv[]) {
 
     // Disable reconnection timer for deterministic test.
     debugging_options::get_instance().disable_reconn_backoff_ = true;
+
+    ts.doTest("snapshot decline compatibility", snapshot_decline_compatibility_test);
+    ts.doTest("snapshot decline", snapshot_decline_test,
+              TestRange<size_t>(0, 3, 1, StepType::LINEAR));
 
     ts.doTest( "snapshot basic test",
                snapshot_basic_test );

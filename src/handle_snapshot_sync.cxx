@@ -455,6 +455,10 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
               "next log idx %" PRIu64 ", matched idx %" PRIu64 "",
               srv_to_join_->get_next_log_idx(),
               srv_to_join_->get_matched_idx() );
+    } else if (!resp.get_accepted() && snp->get_type() == snapshot::logical_object) {
+        // A decline carries a log slot, not a logical object ID. Discard the
+        // failed transfer so a still-needed snapshot restarts with metadata.
+        clear_snapshot_sync_ctx(*srv_to_join_);
     } else {
         sync_ctx->set_offset(resp.get_next_idx());
         p_db( "continue to send snapshot to new server at offset %" PRIu64 "",
