@@ -207,6 +207,7 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
     return resp;
 }
 
+/** Return the response without starting a forced election if the recipient is now a learner. */
 ptr<resp_msg> raft_server::handle_leadership_takeover
                            ( req_msg& req,
                              ptr<custom_notification_msg> msg,
@@ -218,6 +219,9 @@ ptr<resp_msg> raft_server::handle_leadership_takeover
         return resp;
     }
     p_in("[LEADERSHIP TAKEOVER] got request");
+
+    // A delayed takeover can arrive after demotion. Do not advance the term or self-vote.
+    if (im_learner_) return resp;
 
     // Initiate force vote (ignoring priority).
     initiate_vote(true);

@@ -313,6 +313,7 @@ void raft_server::request_vote(bool force_vote) {
     }
 }
 
+/** Decide whether to grant a vote in the adopted term. Learners never record a candidate. */
 ptr<resp_msg> raft_server::handle_vote_req(req_msg& req) {
     const ulong last_log_idx = log_store_->next_slot() - 1;
     // An empty, fully compacted log store returns a dummy entry with
@@ -343,7 +344,9 @@ ptr<resp_msg> raft_server::handle_vote_req(req_msg& req) {
         ( req.get_last_log_term() == last_log_term &&
           last_log_idx <= req.get_last_log_idx() );
 
+    // process_req has already adopted any higher term. Only a voter may record a grant.
     bool grant =
+        !im_learner_ &&
         req.get_term() == state_->get_term() &&
         log_okay &&
         ( state_->get_voted_for() == req.get_src() ||
@@ -435,6 +438,7 @@ void raft_server::handle_vote_resp(resp_msg& resp) {
     }
 }
 
+/** Report election readiness without persisting a vote. Learners always decline. */
 ptr<resp_msg> raft_server::handle_prevote_req(req_msg& req) {
     ulong next_idx_for_resp = 0;
     auto entry = peers_.find(req.get_src());
@@ -481,6 +485,9 @@ ptr<resp_msg> raft_server::handle_prevote_req(req_msg& req) {
             id_,
             req.get_src(),
             next_idx_for_resp ) );
+
+    // Keep the normal response term and removal hint, even during learner catch-up.
+    if (im_learner_) return resp;
 
     // NOTE:
     //   While `catching_up_` flag is on, this server does not get

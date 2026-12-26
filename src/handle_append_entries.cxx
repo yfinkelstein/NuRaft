@@ -1183,6 +1183,7 @@ bool raft_server::try_update_precommit_index(ulong desired, const size_t MAX_ATT
     return false;
 }
 
+/** Process peer progress and recheck voter eligibility before completing a pending transfer. */
 void raft_server::handle_append_entries_resp(resp_msg& resp) {
     check_srv_to_leave_timeout();
 
@@ -1455,6 +1456,8 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
     ulong p_matched_idx = p->get_matched_idx();
     if ( write_paused_ &&
          p->get_id() == next_leader_candidate_ &&
+         // Membership may have changed since nomination.
+         is_regular_member(p) &&
          p_matched_idx &&
          p_matched_idx == log_store_->next_slot() - 1 &&
          p->make_busy() ) {
