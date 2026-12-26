@@ -26,6 +26,7 @@ limitations under the License.
 #define  _CRT_SECURE_NO_WARNINGS
 
 #include "asio_service.hxx"
+#include "request_size.hxx"
 
 #include "buffer_serializer.hxx"
 #include "callback.hxx"
@@ -581,7 +582,7 @@ public:
             h_bs.pos(RPC_REQ_HEADER_SIZE - CRC_FLAGS_LEN - DATA_SIZE_LEN);
             int32 data_size = h_bs.get_i32();
             // Up to 1GB.
-            if (data_size < 0 || data_size > 0x40000000) {
+            if (data_size < 0 || static_cast<size_t>(data_size) > request_size::max_data) {
                 p_er("bad log data size in the header %d, stop "
                      "this session to protect further corruption",
                      data_size);
@@ -788,13 +789,8 @@ private:
                 }
             }
 
-            size_t LOG_ENTRY_SIZE = 8 + 1 + 4;
-            if (flags_ & INCLUDE_LOG_TIMESTAMP) {
-                LOG_ENTRY_SIZE += 8;
-            }
-            if (flags_ & CRC_ON_PAYLOAD) {
-                LOG_ENTRY_SIZE += 5;
-            }
+            const auto LOG_ENTRY_SIZE = request_size::entry_header(
+                flags_ & INCLUDE_LOG_TIMESTAMP, flags_ & CRC_ON_PAYLOAD);
 
             while (log_ctx_size > ss.pos()) {
                 if (log_ctx_size - ss.pos() < LOG_ENTRY_SIZE) {
@@ -1514,16 +1510,15 @@ public:
 
         // serialize req, send and read response
         std::vector<ptr<buffer>> log_entry_bufs;
-        int32 log_data_size(0);
+        size_t log_data_size = 0;
 
         uint32_t flags = 0x0;
-        size_t LOG_ENTRY_SIZE = 8 + 1 + 4;
+        const auto LOG_ENTRY_SIZE = request_size::entry_header(
+            impl_->get_options().replicate_log_timestamp_, impl_->get_options().crc_on_payload_);
         if (impl_->get_options().replicate_log_timestamp_) {
-            LOG_ENTRY_SIZE += 8;
             flags |= INCLUDE_LOG_TIMESTAMP;
         }
         if (impl_->get_options().crc_on_payload_) {
-            LOG_ENTRY_SIZE += 5;
             flags |= CRC_ON_PAYLOAD;
         }
 
@@ -1537,6 +1532,11 @@ public:
 
         for (auto& entry: req->log_entries()) {
             ptr<log_entry>& le = entry;
+            if (!request_size::add(log_data_size, LOG_ENTRY_SIZE, le->get_buf().size())) {
+                std::string error = "log entries exceed ASIO request data size";
+                handle_error(req, error, when_done);
+                return;
+            }
             ptr<buffer> entry_buf = buffer::alloc
                                     ( LOG_ENTRY_SIZE + le->get_buf().size() );
 #if 0
@@ -1557,14 +1557,12 @@ public:
                 ss.put_u8(le->has_crc32() ? 1 : 0);
                 ss.put_u32(le->get_crc32());
             }
-            ss.put_i32( le->get_buf().size() );
+            ss.put_i32( static_cast<int32>(le->get_buf().size()) );
             ss.put_raw( le->get_buf().data_begin(), le->get_buf().size() );
 #endif
             log_entry_bufs.push_back(entry_buf);
-            log_data_size += (int32)entry_buf->size();
         }
 
-        size_t meta_size = 0;
         std::string meta_str;
         if (impl_->get_options().write_req_meta_) {
             meta_str = impl_->get_options().write_req_meta_
@@ -1572,12 +1570,16 @@ public:
             if (!meta_str.empty()) {
                 // If callback for meta is given, set flag.
                 flags |= INCLUDE_META;
-                meta_size = sizeof(int32) + meta_str.size();
+                if (!request_size::add(log_data_size, sizeof(int32), meta_str.size())) {
+                    std::string error = "metadata exceeds remaining ASIO request data size";
+                    handle_error(req, error, when_done);
+                    return;
+                }
             }
         }
 
         ptr<buffer> req_buf =
-            buffer::alloc(RPC_REQ_HEADER_SIZE + meta_size + log_data_size);
+            buffer::alloc(RPC_REQ_HEADER_SIZE + log_data_size);
 
         // Deprecate `buffer::put` and use `buffer_serializer`.
 
@@ -1593,7 +1595,7 @@ public:
         // req_buf->put(req->get_last_log_term());
         // req_buf->put(req->get_last_log_idx());
         // req_buf->put(req->get_commit_idx());
-        // req_buf->put((int32)meta_size + log_data_size);
+        // req_buf->put((int32)log_data_size);
 
         buffer_serializer req_buf_bs(req_buf);
         req_buf_bs.put_u8(0x0);
@@ -1604,7 +1606,7 @@ public:
         req_buf_bs.put_u64(req->get_last_log_term());
         req_buf_bs.put_u64(req->get_last_log_idx());
         req_buf_bs.put_u64(req->get_commit_idx());
-        req_buf_bs.put_i32((int32)meta_size + log_data_size);
+        req_buf_bs.put_i32(static_cast<int32>(log_data_size));
 
         // Calculate CRC32 on header-only.
         uint32_t crc_header = crc32_8( req_buf->data_begin(),
@@ -1634,7 +1636,7 @@ public:
 
         if (impl_->get_options().crc_on_entire_message_) {
             uint32_t crc_payload = crc32_8( req_buf->data_begin() + payload_pos,
-                                            meta_size + log_data_size,
+                                            log_data_size,
                                             crc_header );
             // Overwrite CRC field.
             flags |= CRC_ON_ENTIRE_MESSAGE;

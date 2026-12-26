@@ -19,6 +19,7 @@ limitations under the License.
 **************************************************************************/
 
 #include "nuraft.hxx"
+#include "request_size.hxx"
 
 #include "test_common.h"
 
@@ -29,6 +30,23 @@ limitations under the License.
 using namespace nuraft;
 
 namespace buffer_test {
+
+/** Exercise transport arithmetic without allocating a near-limit buffer. */
+int request_size_test() {
+    using bytes = request_size;
+    CHK_EQ(13u, bytes::entry_header(false, false));
+    CHK_EQ(26u, bytes::entry_header(true, true));
+    size_t used = 0;
+    CHK_TRUE(bytes::add(used, 13, 17));
+    CHK_TRUE(bytes::add(used, 26, bytes::max_data - 56 - 9));
+    CHK_FALSE(bytes::add(used, 4, 6));
+    CHK_TRUE(bytes::add(used, 4, 5));
+    CHK_EQ(size_t(bytes::max_data), used);
+    CHK_FALSE(bytes::add(used, 0, 1));
+    CHK_FALSE(bytes::add(used, 13, std::numeric_limits<size_t>::max()));
+    CHK_FALSE(bytes::add(used, std::numeric_limits<size_t>::max(), 0));
+    return 0;
+}
 
 int buffer_basic_test(size_t buf_size) {
     ptr<buffer> buf = buffer::alloc(buf_size);
@@ -266,6 +284,7 @@ int main(int argc, char** argv) {
 
     ts.options.printTestMessage = false;
 
+    ts.doTest("ASIO request size", request_size_test);
     ts.doTest( "buffer basic test",
                buffer_basic_test,
                TestRange<size_t>( {1024, 0x8000, 0x10000} ) );
