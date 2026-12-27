@@ -1249,6 +1249,7 @@ int priority_broadcast_with_live_leader_test() {
     return 0;
 }
 
+/** Exercise write-once context admission and ordinary updates on a real Raft group. */
 int custom_user_context_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -1264,6 +1265,23 @@ int custom_user_context_test() {
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
+
+    const auto term = s1.raftServer->get_term();
+    const auto config_idx = s1.raftServer->get_config()->get_log_idx();
+    const auto first_slot = s1.raftServer->get_log_store()->next_slot();
+    const std::string initial_ctx = "initial context";
+    CHK_Z( s2.raftServer->initialize_user_ctx(initial_ctx, term, config_idx) );
+    CHK_Z( s1.raftServer->initialize_user_ctx(initial_ctx, term + 1, config_idx) );
+    CHK_Z( s1.raftServer->initialize_user_ctx(initial_ctx, term, config_idx + 1) );
+    CHK_EQ( first_slot, s1.raftServer->initialize_user_ctx(initial_ctx, term, config_idx) );
+    CHK_Z( s1.raftServer->initialize_user_ctx(initial_ctx, term, config_idx) );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( initial_ctx, s2.raftServer->get_user_ctx() );
+    CHK_EQ( initial_ctx, s3.raftServer->get_user_ctx() );
+    CHK_Z( s1.raftServer->initialize_user_ctx("different context", term, first_slot) );
+    CHK_EQ( first_slot + 1, s1.raftServer->get_log_store()->next_slot() );
 
     // Set custom context into Raft cluster config.
     const std::string CUSTOM_CTX = "hello world";

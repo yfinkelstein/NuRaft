@@ -448,6 +448,15 @@ public:
     void set_user_ctx(const std::string& ctx);
 
     /**
+     * Append the first nonempty context for a committed cluster configuration.
+     * Serializes with leadership and membership changes. The caller must wait for the
+     * returned slot to commit before using the context or acknowledging its publication.
+     * Returns zero if the term or configuration changed, a configuration change is pending,
+     * the server is ineligible, or a context already exists.
+     */
+    ulong initialize_user_ctx(const std::string& ctx, ulong expected_term, ulong expected_config_idx);
+
+    /**
      * Get custom context from the current cluster config.
      *
      * @return Custom context.

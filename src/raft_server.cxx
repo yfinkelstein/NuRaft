@@ -1851,6 +1851,32 @@ void raft_server::set_user_ctx(const std::string& ctx) {
     request_append_entries();
 }
 
+/** Keep the current configuration and leadership check atomic with appending the new record. */
+ulong raft_server::initialize_user_ctx(const std::string& ctx, ulong expected_term, ulong expected_config_idx) {
+    recur_lock(lock_);
+    if (stopping_ || !is_leader() || !expected_term || state_->get_term() != expected_term ||
+        !expected_config_idx || config_changing_ || srv_to_join_ || ctx.empty()) {
+        return 0;
+    }
+
+    const auto current = get_config();
+    if (current->get_log_idx() != expected_config_idx || current->is_async_replication() ||
+        !current->get_user_ctx().empty()) {
+        return 0;
+    }
+
+    const auto bytes = current->serialize();
+    const auto next = cluster_config::deserialize(*bytes);
+    next->set_log_idx(log_store_->next_slot());
+    next->set_user_ctx(ctx);
+    auto entry = cs_new<log_entry>(expected_term, next->serialize(), log_val_type::conf,
+                                   timer_helper::get_timeofday_us());
+    const auto index = store_log_entry(entry);
+    config_changing_ = true;
+    request_append_entries();
+    return index;
+}
+
 std::string raft_server::get_user_ctx() const {
     ptr<cluster_config> c_conf = get_config();
     return c_conf->get_user_ctx();
