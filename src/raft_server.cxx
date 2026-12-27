@@ -1004,13 +1004,18 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
         handle_vote_resp(*resp);
         break;
 
-    case msg_type::append_entries_response:
-        {
-            cb_func::Param param(id_, leader_, resp->get_src(), resp.get());
-            ctx_->cb_func_.call(cb_func::ReceivedAppendEntriesResp, &param);
+    case msg_type::append_entries_response: {
+        const auto member = peers_.find(resp->get_src());
+        if (role_ != srv_role::leader || resp->get_term() != state_->get_term() || resp->get_dst() != id_ ||
+            member == peers_.end() || member->second != resp->get_peer() ||
+            (resp->get_accepted() && (!resp->get_next_idx() || resp->get_next_idx() > log_store_->next_slot()))) {
+            break;
         }
+        cb_func::Param param(id_, leader_, resp->get_src(), resp.get());
+        ctx_->cb_func_.call(cb_func::ReceivedAppendEntriesResp, &param);
         handle_append_entries_resp(*resp);
         break;
+    }
 
     case msg_type::install_snapshot_response:
         handle_install_snapshot_resp(*resp);
@@ -1162,6 +1167,8 @@ void raft_server::become_leader() {
             // reconnect_client(*pp);
 
             pp->set_next_log_idx(log_store_->next_slot());
+            // Every match used by this leader must come from its own term.
+            pp->set_matched_idx(0);
             pp->reset_stream();
             enable_hb_for_peer(*pp);
             pp->set_recovered();

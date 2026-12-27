@@ -94,12 +94,27 @@ int blocking_commit_timeout_result_test() {
     return 0;
 }
 
-/** A singleton must honor a fixed-voter embedder's veto, even at election. */
+/** Simulate the local WAL proof that a one-member state machine requires before commit. */
+class CommitBoundStateMachine : public TestSm {
+public:
+    using TestSm::TestSm;
+
+    /** Keep the current commit until the test supplies local persistence. Runs on the Raft caller. */
+    uint64_t adjust_commit_index(const adjust_commit_index_params& params) override {
+        return durable ? params.expected_commit_index_ : params.current_commit_index_;
+    }
+
+    /** The test controls when the singleton may commit its local prefix. */
+    bool durable = false;
+};
+
+/** A singleton must honor the embedder veto and the state machine's local durability bound. */
 int commit_without_peer_test() {
     reset_log_files();
     ptr<FakeNetworkBase> network = cs_new<FakeNetworkBase>();
     RaftPkg node(network, 1, "S1");
     bool veto = true;
+    auto machine = cs_new<CommitBoundStateMachine>(network->getLogger());
     /** Suppress the shortcut until the test explicitly opts back in. */
     auto callback = [&](cb_func::Type type, cb_func::Param* param) {
         if (type == cb_func::CommitWithoutPeer && veto) return cb_func::ReturnNull;
@@ -109,13 +124,18 @@ int commit_without_peer_test() {
     params.with_election_timeout_lower(0);
     params.return_method_ = raft_params::async_handler;
     params.use_bg_thread_for_urgent_commit_ = false;
-    CHK_Z( launch_servers({&node}, &params, false, callback) );
+    /** Install the simulated durability owner before the first election can append its configuration. */
+    auto bind_machine = [&machine](RaftPkg* pkg) { pkg->ctx->state_machine_ = machine; };
+    CHK_Z( launch_servers({&node}, &params, false, callback, bind_machine) );
     CHK_GT( node.raftServer->get_log_idx_at_becoming_leader(), 0 );
     CHK_Z( node.raftServer->get_target_committed_log_idx() );
     node.raftServer->append_entries({buffer::alloc(1)});
     CHK_Z( node.raftServer->get_target_committed_log_idx() );
     veto = false;
     node.raftServer->append_entries({buffer::alloc(1)});
+    CHK_Z( node.raftServer->get_target_committed_log_idx() );
+    machine->durable = true;
+    node.raftServer->notify_log_append_completion(true);
     CHK_EQ( node.raftServer->get_target_committed_log_idx(),
             node.raftServer->get_last_log_idx() );
     node.raftServer->shutdown();

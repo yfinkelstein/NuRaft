@@ -166,8 +166,8 @@ void raft_server::request_append_entries() {
         cb_func::Param param(id_, leader_);
         if (ctx_->cb_func_.call(cb_func::CommitWithoutPeer, &param) ==
             CbReturnCode::ReturnNull) return;
-        uint64_t leader_index = get_current_leader_index();
-        commit(leader_index);
+        // The state machine can require local WAL durability even for a one-member quorum.
+        commit(get_expected_committed_log_idx());
         return;
     }
 
