@@ -143,6 +143,46 @@ int commit_without_peer_test() {
     return 0;
 }
 
+/** Expose the transport's request entry point for direct delivery of synchronous test requests. */
+struct JoinRequestReceiver : raft_server_handler {
+    using raft_server_handler::process_req;
+};
+
+/** Accept a current invitation without erasing a persisted vote. Reject older invitations without state changes. */
+int join_preserves_current_term_vote_test() {
+    reset_log_files();
+    auto network = cs_new<FakeNetworkBase>();
+    RaftPkg returning_replica(network, 2, "S2");
+    raft_server::init_options options(true, true, true);
+    /** Install the returning replica's earlier ballot before starting its listener. */
+    returning_replica.initServer(nullptr, options, [](RaftPkg* replica) {
+        replica->sMgr->save_state(srv_state(5, 1, false, false, false));
+    });
+
+    const auto membership = cs_new<cluster_config>();
+    membership->get_servers().push_back(cs_new<srv_config>(1, "S1"));
+    /** Deliver one invitation through the same handler used by the network transport. */
+    const auto invite = [&](ulong term) {
+        req_msg request(term, join_cluster_request, 1, 2, 0, 0, 0);
+        request.log_entries().push_back(cs_new<log_entry>(term, membership->serialize(), log_val_type::conf));
+        return JoinRequestReceiver::process_req(returning_replica.raftServer.get(), request);
+    };
+
+    CHK_FALSE(invite(4)->get_accepted());
+    CHK_EQ(5, returning_replica.sMgr->read_state()->get_term());
+    CHK_EQ(1, returning_replica.sMgr->read_state()->get_voted_for());
+    CHK_TRUE(invite(5)->get_accepted());
+    CHK_EQ(5, returning_replica.sMgr->read_state()->get_term());
+    CHK_EQ(1, returning_replica.sMgr->read_state()->get_voted_for());
+    CHK_TRUE(invite(6)->get_accepted());
+    CHK_EQ(6, returning_replica.sMgr->read_state()->get_term());
+    CHK_EQ(-1, returning_replica.sMgr->read_state()->get_voted_for());
+
+    returning_replica.raftServer->shutdown();
+    network->destroy();
+    return 0;
+}
+
 int make_group_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2358,6 +2398,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "remove and then rejoin test",
                remove_and_then_rejoin_test );
+
+    ts.doTest( "join preserves the current term vote test",
+               join_preserves_current_term_vote_test );
 
     ts.doTest( "remove srv timeout append entries resp test",
                remove_srv_timeout_append_entries_resp_test );

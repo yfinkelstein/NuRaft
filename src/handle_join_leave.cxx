@@ -152,6 +152,7 @@ void raft_server::invite_srv_to_join_cluster() {
          srv_to_join_->get_endpoint().c_str());
 }
 
+/** Handle a leader's invitation under the Raft lock. Persist a new term before acknowledging the join. */
 ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     std::vector<ptr<log_entry>>& entries = req.log_entries();
     ptr<resp_msg> resp = cs_new<resp_msg>
@@ -159,6 +160,10 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
                            msg_type::join_cluster_response,
                            id_,
                            req.get_src() );
+    if (req.get_term() < state_->get_term()) {
+        p_in("reject join invitation from an earlier term");
+        return resp;
+    }
     if ( entries.size() != 1 ||
          entries[0]->get_val_type() != log_val_type::conf ) {
         p_in("receive an invalid JoinClusterRequest as the log entry value "
@@ -267,8 +272,11 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         quick_commit_index_.store( initial_commit_index_ );
     }
 
-    state_->set_voted_for(-1);
-    state_->set_term(req.get_term());
+    // A replica may have voted earlier in the term in which it left the group.
+    if (req.get_term() > state_->get_term()) {
+        state_->set_term(req.get_term());
+        state_->set_voted_for(-1);
+    }
     ctx_->state_mgr_->save_state(*state_);
 
     cb_func::Param follower_param(id_, leader_);
