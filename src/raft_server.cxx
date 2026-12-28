@@ -1858,17 +1858,23 @@ void raft_server::set_user_ctx(const std::string& ctx) {
     request_append_entries();
 }
 
-/** Keep the current configuration and leadership check atomic with appending the new record. */
+/** Use the compare-and-replace path with the original write-once empty-context condition. */
 ulong raft_server::initialize_user_ctx(const std::string& ctx, ulong expected_term, ulong expected_config_idx) {
+    return replace_user_ctx({}, ctx, expected_term, expected_config_idx);
+}
+
+/** Check leadership and the committed configuration atomically with appending its replacement. */
+ulong raft_server::replace_user_ctx(const std::string& expected_ctx, const std::string& ctx,
+                                    ulong expected_term, ulong expected_config_idx) {
     recur_lock(lock_);
     if (stopping_ || !is_leader() || !expected_term || state_->get_term() != expected_term ||
-        !expected_config_idx || config_changing_ || srv_to_join_ || ctx.empty()) {
+        !expected_config_idx || config_changing_ || srv_to_join_ || ctx.empty() || ctx == expected_ctx) {
         return 0;
     }
 
     const auto current = get_config();
     if (current->get_log_idx() != expected_config_idx || current->is_async_replication() ||
-        !current->get_user_ctx().empty()) {
+        current->get_user_ctx() != expected_ctx) {
         return 0;
     }
 

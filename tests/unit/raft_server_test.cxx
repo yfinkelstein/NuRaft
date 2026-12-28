@@ -1343,6 +1343,21 @@ int custom_user_context_test() {
     CHK_Z( s1.raftServer->initialize_user_ctx("different context", term, first_slot) );
     CHK_EQ( first_slot + 1, s1.raftServer->get_log_store()->next_slot() );
 
+    const std::string next_ctx = "replacement context";
+    CHK_Z( s2.raftServer->replace_user_ctx(initial_ctx, next_ctx, term, first_slot) );
+    CHK_Z( s1.raftServer->replace_user_ctx(initial_ctx, next_ctx, term + 1, first_slot) );
+    CHK_Z( s1.raftServer->replace_user_ctx(initial_ctx, next_ctx, term, config_idx) );
+    CHK_Z( s1.raftServer->replace_user_ctx("stale context", next_ctx, term, first_slot) );
+    CHK_Z( s1.raftServer->replace_user_ctx(initial_ctx, initial_ctx, term, first_slot) );
+    CHK_EQ( first_slot + 1, s1.raftServer->replace_user_ctx(initial_ctx, next_ctx, term, first_slot) );
+    CHK_EQ( initial_ctx, s1.raftServer->get_user_ctx() );
+    CHK_Z( s1.raftServer->replace_user_ctx(initial_ctx, "in-flight context", term, first_slot) );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( next_ctx, s2.raftServer->get_user_ctx() );
+    CHK_EQ( next_ctx, s3.raftServer->get_user_ctx() );
+
     // Set custom context into Raft cluster config.
     const std::string CUSTOM_CTX = "hello world";
     s1.raftServer->set_user_ctx(CUSTOM_CTX);

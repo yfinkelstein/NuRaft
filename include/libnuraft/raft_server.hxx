@@ -457,6 +457,15 @@ public:
     ulong initialize_user_ctx(const std::string& ctx, ulong expected_term, ulong expected_config_idx);
 
     /**
+     * Compare the committed configuration and context under the Raft lock before appending a replacement.
+     * Both strings are borrowed through the append. Returns zero if the leader, term, configuration or
+     * expected context changed, or a configuration change is already in flight. A nonzero slot is a
+     * submission receipt and the caller must wait for its commit.
+     */
+    ulong replace_user_ctx(const std::string& expected_ctx, const std::string& ctx,
+                           ulong expected_term, ulong expected_config_idx);
+
+    /**
      * Get custom context from the current cluster config.
      *
      * @return Custom context.
